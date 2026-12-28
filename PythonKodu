@@ -1,0 +1,727 @@
+import ctypes
+import json
+import os
+import queue
+import shutil
+import threading
+import time
+import webbrowser
+from datetime import datetime
+from tkinter import filedialog
+
+import customtkinter as ctk
+import psutil
+import serial
+import serial.tools.list_ports
+import win32con
+import win32gui
+import win32process
+
+# ═══════════════════════════ SABİTLER ═══════════════════════════
+
+COLOR_BG           = "#0F172A"
+COLOR_CARD         = "#1E293B"
+COLOR_INNER        = "#0B1220"
+COLOR_BORDER       = "#2A3A52"
+COLOR_ACCENT       = "#6366F1"
+COLOR_ACCENT_HOVER = "#4F46E5"
+COLOR_GREEN        = "#10B981"
+COLOR_GREEN_HOVER  = "#059669"
+COLOR_RED          = "#EF4444"
+COLOR_RED_HOVER    = "#DC2626"
+COLOR_GRAY         = "#334155"
+COLOR_GRAY_HOVER   = "#475569"
+COLOR_TEXT         = "#F1F5F9"
+COLOR_SUBTEXT      = "#94A3B8"
+COLOR_DISTANCE     = "#7DD3FC"
+
+SETTINGS_PATH = os.path.join(os.path.expanduser("~"), "sensor_otomasyon.json")
+
+BAUD_RATE        = 9600
+POLL_MS          = 20     # Arayüz olay kontrolü (ms) — hızlı tepki
+APP_FOCUS_DELAY  = 1.5    # sn — site açıldıktan sonra uygulamayı öne getir
+
+# Tekrar bekleme seçenekleri: etiket -> saniye
+REPEAT_OPTIONS = {
+    "3 sn":    3,
+    "5 sn":    5,
+    "10 sn":   10,
+    "20 sn":   20,
+    "30 sn":   30,
+    "1 dk":    60,
+    "3 dk":    180,
+    "5 dk":    300,
+    "10 dk":   600,
+    "30 dk":   1800,
+    "1 saat":  3600,
+}
+
+# Tepki hızı seçenekleri: etiket -> gerekli ardışık ölçüm sayısı (Arduino 40 ms'de bir ölçer)
+SPEED_OPTIONS = {
+    "⚡ Anında  (~40 ms)":  1,
+    "Hızlı     (~80 ms)":   2,
+    "Dengeli   (~160 ms)":  4,
+    "Güvenli   (~320 ms)":  8,
+}
+
+# Bilinen uygulamalar: ad -> (başlatma komutu, [işlem adları], [pencere başlığı parçaları])
+APP_ALIASES = {
+    "not defteri":    ("notepad",   ["notepad.exe"],       ["not defteri", "notepad"]),
+    "notepad":        ("notepad",   ["notepad.exe"],       ["not defteri", "notepad"]),
+    "hesap makinesi": ("calc",      ["calculatorapp.exe"], ["hesap makinesi", "calculator"]),
+    "calc":           ("calc",      ["calculatorapp.exe"], ["hesap makinesi", "calculator"]),
+    "chrome":         ("chrome",    ["chrome.exe"],        ["google chrome"]),
+    "edge":           ("msedge",    ["msedge.exe"],        []),
+    "word":           ("winword",   ["winword.exe"],       []),
+    "excel":          ("excel",     ["excel.exe"],         []),
+    "powerpoint":     ("powerpnt",  ["powerpnt.exe"],      []),
+    "paint":          ("mspaint",   ["mspaint.exe"],       ["paint"]),
+    "spotify":        ("spotify:",  ["spotify.exe"],       ["spotify"]),
+}
+
+WINDOWS_SKIP_TITLES = {"program manager"}
+
+
+# ═══════════════════ WINDOWS PENCERE YARDIMCILARI ═══════════════════
+
+def enum_windows():
+    """Görünür tüm pencereleri listeler: (hwnd, başlık, pid, işlem adı)."""
+    windows = []
+
+    def _callback(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = win32gui.GetWindowText(hwnd)
+        if not title or title.lower() in WINDOWS_SKIP_TITLES:
+            return True
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if pid == os.getpid():                      # kendi penceremizi listeleme
+            return True
+        try:
+            process_name = psutil.Process(pid).name().lower()
+        except psutil.Error:
+            process_name = ""
+        windows.append((hwnd, title, pid, process_name))
+        return True
+
+    win32gui.EnumWindows(_callback, None)
+    return windows
+
+
+def find_window(name, exe_path):
+    """Ada / exe yoluna uyan açık pencerenin hwnd değerini döndürür."""
+    key = name.strip().lower()
+
+    if exe_path.lower().endswith(".exe"):
+        process_names = [os.path.basename(exe_path).lower()]
+        title_keys = []
+    elif key in APP_ALIASES:
+        _, process_names, title_keys = APP_ALIASES[key]
+    else:
+        process_names = [key + ".exe"] if key else []
+        title_keys = [key] if key else []
+
+    windows = enum_windows()
+
+    # 1. öncelik: işlem adı eşleşmesi (en güvenilir)
+    for hwnd, _, _, process in windows:
+        if process and process in process_names:
+            return hwnd
+    # 2. öncelik: pencere başlığı eşleşmesi
+    for hwnd, title, _, _ in windows:
+        lowered = title.lower()
+        if any(k in lowered for k in title_keys):
+            return hwnd
+    return None
+
+
+def focus_window(hwnd):
+    """Pencereyi simge durumundan çıkarır ve en öne getirir."""
+    user32 = ctypes.windll.user32
+
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+
+    # ALT tuşu, Windows'un öne getirme kısıtlamasını aşmaya yarar
+    try:
+        user32.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        finally:
+            user32.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+
+    time.sleep(0.15)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # Son çare: küçültüp geri getir
+        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        time.sleep(0.15)
+
+    return win32gui.GetForegroundWindow() == hwnd
+
+
+def find_shortcut(name):
+    """Başlat Menüsü'nde ada uyan .lnk kısayolu arar."""
+    partial_match = None
+    for env_var in ("APPDATA", "PROGRAMDATA"):
+        root = os.path.join(os.environ.get(env_var, ""),
+                            r"Microsoft\Windows\Start Menu\Programs")
+        for folder, _, files in os.walk(root):
+            for file_name in files:
+                stem, ext = os.path.splitext(file_name.lower())
+                if ext != ".lnk" or "uninstall" in stem or "kaldır" in stem:
+                    continue
+                if stem == name:
+                    return os.path.join(folder, file_name)
+                if name in stem and partial_match is None:
+                    partial_match = os.path.join(folder, file_name)
+    return partial_match
+
+
+def launch_app(name, exe_path):
+    """Uygulamayı başlatmak için sırayla tüm yöntemleri dener."""
+    key = name.strip().lower()
+    candidates = []
+    if exe_path:
+        candidates.append(exe_path)
+    if key in APP_ALIASES:
+        candidates.append(APP_ALIASES[key][0])
+    if key:
+        candidates += [find_shortcut(key), shutil.which(name), name]
+
+    for target in candidates:
+        if not target:
+            continue
+        try:
+            os.startfile(target)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+# ═══════════════════════════ ANA UYGULAMA ═══════════════════════════
+
+class AutomationApp(ctk.CTk):
+
+    def __init__(self):
+        super().__init__()
+        self.title("Sensör Otomasyon Paneli")
+        self.geometry("960x700")
+        self.minsize(920, 670)
+        self.configure(fg_color=COLOR_BG)
+
+        # Seri port durumu
+        self.serial_port   = None
+        self.reader_thread = None
+        self.stop_event    = None
+        self.event_queue   = queue.Queue()
+
+        # Tetikleme durumu
+        self.last_trigger_time   = 0.0
+        self.threshold_confirmed = ""
+        self.speed_confirmed     = ""
+        self.slider_job          = None
+
+        # Açık pencereler: {etiket: (hwnd, başlık, pid, işlem)}
+        self.open_windows    = {}
+        self.last_typed_name = ""
+
+        self._build_ui()
+        self._load_settings()
+        self.refresh_ports()
+        self.refresh_windows()
+        self.log("Sistem hazır 🚀  Portu seçip 'Başlat'a basın veya manuel çalıştırın.")
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(POLL_MS, self.poll_events)
+
+    # ────────────────────── ARAYÜZ KURULUMU ──────────────────────
+
+    def _make_card(self, title):
+        card = ctk.CTkFrame(self, fg_color=COLOR_CARD, corner_radius=16,
+                            border_width=1, border_color=COLOR_BORDER)
+        ctk.CTkLabel(card, text=title, text_color=COLOR_TEXT,
+                     font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=18, pady=(12, 4))
+        return card
+
+    def _make_switch(self, parent, text):
+        switch = ctk.CTkSwitch(parent, text=text, progress_color=COLOR_ACCENT,
+                               text_color=COLOR_TEXT, font=("Segoe UI", 13))
+        switch.pack(anchor="w", padx=18, pady=4)
+        return switch
+
+    def _make_entry(self, parent, placeholder):
+        return ctk.CTkEntry(parent, placeholder_text=placeholder, height=36,
+                            corner_radius=10, fg_color=COLOR_INNER,
+                            border_color=COLOR_BORDER, text_color=COLOR_TEXT)
+
+    def _make_combo(self, parent, command=None):
+        return ctk.CTkComboBox(parent, values=[""], height=36, corner_radius=10,
+                               state="readonly", command=command,
+                               fg_color=COLOR_INNER, border_color=COLOR_BORDER,
+                               text_color=COLOR_TEXT, button_color=COLOR_ACCENT,
+                               button_hover_color=COLOR_ACCENT_HOVER,
+                               dropdown_fg_color=COLOR_CARD)
+
+    def _make_small_button(self, parent, text, command, width=44):
+        return ctk.CTkButton(parent, text=text, width=width, height=36,
+                             corner_radius=10, fg_color=COLOR_GRAY,
+                             hover_color=COLOR_GRAY_HOVER,
+                             font=("Segoe UI", 13), command=command)
+
+    def _build_ui(self):
+        self.grid_columnconfigure((0, 1), weight=1, uniform="columns")
+        self.grid_rowconfigure(4, weight=1)
+
+        # ── Başlık ──
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(14, 8))
+        ctk.CTkLabel(header, text="⚡ Sensör Otomasyon", text_color=COLOR_TEXT,
+                     font=("Segoe UI", 26, "bold")).pack(side="left")
+        self.badge = ctk.CTkLabel(header, text="● Sensör Kapalı", text_color=COLOR_RED,
+                                  fg_color=COLOR_CARD, corner_radius=14,
+                                  width=170, height=32, font=("Segoe UI", 12, "bold"))
+        self.badge.pack(side="right")
+
+        # ── Site kartı ──
+        site_card = self._make_card("🌐  Web Sitesi")
+        site_card.grid(row=1, column=0, sticky="nsew", padx=(20, 8), pady=6)
+        self.site_switch = self._make_switch(site_card, "Siteyi aç")
+        self.url_entry = self._make_entry(site_card, "https://www.ornek.com")
+        self.url_entry.pack(fill="x", padx=18, pady=(4, 14))
+
+        # ── Uygulama kartı ──
+        app_card = self._make_card("🖥️  Masaüstü Uygulaması")
+        app_card.grid(row=2, column=0, sticky="nsew", padx=(20, 8), pady=6)
+        self.app_switch = self._make_switch(app_card, "Uygulamayı aç / öne getir")
+
+        row = ctk.CTkFrame(app_card, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=4)
+        self.window_combo = self._make_combo(row, command=self.on_window_selected)
+        self.window_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_small_button(row, "🔄", self.refresh_windows).pack(side="right")
+
+        self.app_entry = self._make_entry(app_card, "veya adını yazın: Spotify, Word, Chrome")
+        self.app_entry.pack(fill="x", padx=18, pady=4)
+        self.app_entry.bind("<KeyRelease>", self.on_name_typed)
+
+        row = ctk.CTkFrame(app_card, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(4, 14))
+        self.exe_entry = self._make_entry(row, "Exe yolu (isteğe bağlı — kapalıysa açmak için)")
+        self.exe_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_small_button(row, "Gözat", self.browse_exe, width=70).pack(side="right")
+
+        # ── Sensör kartı ──
+        sensor_card = self._make_card("📡  Sensör")
+        sensor_card.grid(row=1, column=1, rowspan=2, sticky="nsew", padx=(8, 20), pady=6)
+
+        self.distance_label = ctk.CTkLabel(sensor_card, text="-- cm",
+                                           text_color=COLOR_DISTANCE,
+                                           font=("Segoe UI", 48, "bold"))
+        self.distance_label.pack(pady=(8, 0))
+        ctk.CTkLabel(sensor_card, text="anlık mesafe", text_color=COLOR_SUBTEXT,
+                     font=("Segoe UI", 12)).pack()
+
+        self.distance_bar = ctk.CTkProgressBar(sensor_card, progress_color=COLOR_ACCENT)
+        self.distance_bar.set(0)
+        self.distance_bar.pack(fill="x", padx=18, pady=10)
+
+        self.threshold_label = ctk.CTkLabel(sensor_card, text="", text_color=COLOR_TEXT,
+                                            font=("Segoe UI", 13, "bold"))
+        self.threshold_label.pack(pady=(6, 2))
+
+        self.slider = ctk.CTkSlider(sensor_card, from_=5, to=400, number_of_steps=395,
+                                    progress_color=COLOR_ACCENT, button_color=COLOR_ACCENT,
+                                    button_hover_color=COLOR_ACCENT_HOVER,
+                                    command=self.on_slider)
+        self.slider.pack(fill="x", padx=18)
+
+        # ── Tepki hızı seçimi ──
+        speed_row = ctk.CTkFrame(sensor_card, fg_color="transparent")
+        speed_row.pack(fill="x", padx=18, pady=(12, 0))
+        ctk.CTkLabel(speed_row, text="Tepki hızı:", text_color=COLOR_SUBTEXT,
+                     font=("Segoe UI", 12)).pack(side="left")
+        self.speed_combo = self._make_combo(speed_row, command=self.on_speed_selected)
+        self.speed_combo.configure(values=list(SPEED_OPTIONS))
+        self.speed_combo.pack(side="right")
+
+        # ── Tekrar bekleme süresi ──
+        repeat_row = ctk.CTkFrame(sensor_card, fg_color="transparent")
+        repeat_row.pack(fill="x", padx=18, pady=(8, 0))
+        ctk.CTkLabel(repeat_row, text="Tekrar bekleme:", text_color=COLOR_SUBTEXT,
+                     font=("Segoe UI", 12)).pack(side="left")
+        self.repeat_combo = self._make_combo(repeat_row)
+        self.repeat_combo.configure(values=list(REPEAT_OPTIONS))
+        self.repeat_combo.pack(side="right")
+
+        port_row = ctk.CTkFrame(sensor_card, fg_color="transparent")
+        port_row.pack(side="bottom", fill="x", padx=18, pady=14)
+        self.port_combo = self._make_combo(port_row)
+        self.port_combo.pack(side="left", fill="x", expand=True)
+        self._make_small_button(port_row, "🔄", self.refresh_ports).pack(side="left", padx=8)
+        self.connect_button = ctk.CTkButton(
+            port_row, text="▶  Başlat", width=110, height=36, corner_radius=10,
+            fg_color=COLOR_GREEN, hover_color=COLOR_GREEN_HOVER,
+            font=("Segoe UI", 13, "bold"), command=self.toggle_connection)
+        self.connect_button.pack(side="right")
+
+        # ── Ana tetik butonu ──
+        self.run_button = ctk.CTkButton(
+            self, text="⚡  ŞİMDİ ÇALIŞTIR", height=54, corner_radius=14,
+            font=("Segoe UI", 18, "bold"), fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            command=lambda: self.trigger("Arayüz butonu 🖱", force=True))
+        self.run_button.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=10)
+
+        # ── İşlem günlüğü ──
+        self.log_box = ctk.CTkTextbox(self, corner_radius=14, fg_color=COLOR_INNER,
+                                      text_color=COLOR_DISTANCE, font=("Consolas", 12),
+                                      state="disabled", border_width=1,
+                                      border_color=COLOR_BORDER)
+        self.log_box.grid(row=4, column=0, columnspan=2, sticky="nsew",
+                          padx=20, pady=(0, 16))
+
+    # ────────────────────── AYARLAR ──────────────────────
+
+    @staticmethod
+    def _set_entry(entry, value):
+        entry.delete(0, "end")
+        if value:
+            entry.insert(0, value)
+
+    def _load_settings(self):
+        data = {"url": "https://www.google.com", "app": "Not Defteri", "exe": "",
+                "open_site": 1, "open_app": 1, "threshold": 30,
+                "repeat": "5 dk", "speed": "Hızlı     (~80 ms)"}
+        try:
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                data.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+
+        self._set_entry(self.url_entry, data["url"])
+        self._set_entry(self.app_entry, data["app"])
+        self._set_entry(self.exe_entry, data["exe"])
+        self.last_typed_name = data["app"]
+        if data["open_site"]:
+            self.site_switch.select()
+        if data["open_app"]:
+            self.app_switch.select()
+        self.slider.set(data["threshold"])
+        self.threshold_label.configure(
+            text=f"Tetikleme mesafesi:  {int(data['threshold'])} cm")
+        if data["repeat"] in REPEAT_OPTIONS:
+            self.repeat_combo.set(data["repeat"])
+        else:
+            self.repeat_combo.set("5 dk")
+        if data["speed"] in SPEED_OPTIONS:
+            self.speed_combo.set(data["speed"])
+        else:
+            self.speed_combo.set("Hızlı     (~80 ms)")
+
+    def save_settings(self):
+        data = {"url": self.url_entry.get(), "app": self.app_entry.get(),
+                "exe": self.exe_entry.get(),
+                "open_site": self.site_switch.get(),
+                "open_app": self.app_switch.get(),
+                "threshold": round(self.slider.get()),
+                "repeat": self.repeat_combo.get(),
+                "speed": self.speed_combo.get()}
+        try:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except OSError:
+            self.log("⚠ Ayarlar kaydedilemedi.")
+
+    # ────────────────────── GÜNLÜK ──────────────────────
+
+    def log(self, message):
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}]  {message}\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    # ────────────────── PENCERE SEÇİMİ ──────────────────
+
+    def refresh_windows(self):
+        self.open_windows = {}
+        for hwnd, title, pid, process in enum_windows():
+            label = f"{title[:40]}  ({process})"
+            if label in self.open_windows:
+                label = f"{label} #{hwnd}"
+            self.open_windows[label] = (hwnd, title, pid, process)
+        self.window_combo.configure(values=list(self.open_windows) or [""])
+        self.window_combo.set("Açık pencerelerden seç")
+
+    def on_window_selected(self, label):
+        info = self.open_windows.get(label)
+        if not info:
+            return
+        _, title, pid, process = info
+        path = ""
+        if process == "applicationframehost.exe":       # UWP (Mağaza) uygulaması
+            name = title
+        else:
+            name = os.path.splitext(process)[0]
+            try:
+                path = psutil.Process(pid).exe()
+            except psutil.Error:
+                pass
+        self._set_entry(self.app_entry, name)
+        self._set_entry(self.exe_entry, os.path.normpath(path) if path else "")
+        self.last_typed_name = name
+
+    def on_name_typed(self, _event):
+        # Yeni bir ad yazılmaya başlanınca eski exe yolunu temizle
+        current = self.app_entry.get()
+        if current != self.last_typed_name:
+            self.last_typed_name = current
+            self._set_entry(self.exe_entry, "")
+
+    def browse_exe(self):
+        path = filedialog.askopenfilename(title="Uygulamayı seçin",
+                                          filetypes=[("Program", "*.exe *.lnk")])
+        if path:
+            name = os.path.splitext(os.path.basename(path))[0]
+            self._set_entry(self.app_entry, name)
+            self._set_entry(self.exe_entry, os.path.normpath(path))
+            self.last_typed_name = name
+
+    # ────────────────────── TETİKLEME ──────────────────────
+
+    def repeat_cooldown(self):
+        """Seçili tekrar bekleme süresini saniye olarak döndürür."""
+        return float(REPEAT_OPTIONS.get(self.repeat_combo.get(), 300))
+
+    def trigger(self, source, force=False):
+        now = time.monotonic()
+        # force=True (manuel buton) bekleme süresini atlar — her zaman çalışır
+        if not force and now - self.last_trigger_time < self.repeat_cooldown():
+            remaining = int(self.repeat_cooldown() - (now - self.last_trigger_time))
+            self.log(f"⏳ Bekleme süresi dolmadı (kalan: {remaining} sn) — atlandı.")
+            return
+        self.last_trigger_time = now
+
+        open_site = bool(self.site_switch.get())
+        open_app  = bool(self.app_switch.get())
+        if not open_site and not open_app:
+            self.log("⚠ Site ve uygulama kapalı — switch'lerden en az birini açın.")
+            return
+
+        self.log(f"⚡ Tetiklendi: {source}")
+        self.save_settings()
+        self._flash_button()
+
+        delay = 0.0
+        if open_site:
+            url = self.url_entry.get().strip()
+            if url:
+                if "://" not in url:
+                    url = "https://" + url
+                webbrowser.open(url)
+                self.log(f"🌐 Site açıldı: {url}")
+                delay = APP_FOCUS_DELAY      # uygulama tarayıcının üstünde kalsın
+
+        if open_app:
+            name = self.app_entry.get().strip()
+            path = self.exe_entry.get().strip().strip('"')
+            if name or path:
+                threading.Thread(target=self._app_worker,
+                                 args=(name, path, delay), daemon=True).start()
+
+    def _flash_button(self):
+        self.run_button.configure(fg_color=COLOR_GREEN, text="✔  ÇALIŞTIRILDI")
+        self.after(1200, lambda: self.run_button.configure(
+            fg_color=COLOR_ACCENT, text="⚡  ŞİMDİ ÇALIŞTIR"))
+
+    def _app_worker(self, name, exe_path, delay):
+        label = name or os.path.basename(exe_path)
+        time.sleep(delay)
+        try:
+            hwnd = find_window(name, exe_path)
+
+            if hwnd is None:                                # kapalı → başlat
+                self.event_queue.put(("log", f"⏳ '{label}' kapalı, başlatılıyor..."))
+                if not launch_app(name, exe_path):
+                    self.event_queue.put(("log", f"❌ '{label}' bulunamadı — "
+                                                 "'Gözat' ile exe yolunu seçin."))
+                    return
+                for _ in range(30):                         # pencerenin açılmasını bekle (15 sn)
+                    time.sleep(0.5)
+                    hwnd = find_window(name, exe_path)
+                    if hwnd is not None:
+                        break
+
+            if hwnd is not None and focus_window(hwnd):
+                self.event_queue.put(("log", f"🖥️ '{label}' öne getirildi ✔"))
+            else:
+                self.event_queue.put(("log", f"⚠ '{label}' açık olabilir "
+                                             "ama öne getirilemedi."))
+        except Exception as e:
+            self.event_queue.put(("log", f"❌ '{label}' hatası: {e}"))
+
+    # ────────────────────── SERİ PORT ──────────────────────
+
+    def refresh_ports(self):
+        ports = [p.device for p in serial.tools.list_ports.comports()]
+        self.port_combo.configure(values=ports or ["Port yok"])
+        self.port_combo.set(ports[0] if ports else "Port yok")
+
+    def toggle_connection(self):
+        if self.serial_port is not None:
+            self.disconnect()
+            self.log("⏹ Sensör durduruldu.")
+            return
+
+        port = self.port_combo.get()
+        if not port or port == "Port yok":
+            self.log("❌ Bağlanılacak port yok — '🔄' ile listeyi yenileyin.")
+            return
+        try:
+            ser = serial.Serial(port, BAUD_RATE, timeout=0.2, write_timeout=1)
+        except (serial.SerialException, ValueError) as e:
+            self.log(f"❌ Bağlanılamadı: {e}")
+            return
+
+        self.serial_port = ser
+        self.threshold_confirmed = ""
+        self.speed_confirmed = ""
+        self.stop_event = threading.Event()
+        self.reader_thread = threading.Thread(target=self._serial_reader,
+                                              args=(ser, self.stop_event), daemon=True)
+        self.reader_thread.start()
+
+        self.connect_button.configure(text="■  Durdur", fg_color=COLOR_RED,
+                                      hover_color=COLOR_RED_HOVER)
+        self.badge.configure(text=f"● {port} Aktif", text_color=COLOR_GREEN)
+        self.log(f"📡 {port} dinleniyor...")
+        # Arduino'nun resetlenmesini bekle, sonra iki ayarı birden gönder
+        self.after(2500, self.send_sensor_settings)
+
+    def disconnect(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.reader_thread is not None and self.reader_thread.is_alive():
+            self.reader_thread.join(timeout=1.5)
+        self.serial_port   = None
+        self.reader_thread = None
+        self.stop_event    = None
+
+        self.connect_button.configure(text="▶  Başlat", fg_color=COLOR_GREEN,
+                                      hover_color=COLOR_GREEN_HOVER)
+        self.badge.configure(text="● Sensör Kapalı", text_color=COLOR_RED)
+        self.distance_label.configure(text="-- cm", text_color=COLOR_DISTANCE)
+        self.distance_bar.set(0)
+
+    def _serial_reader(self, ser, stop_flag):
+        """Arka planda Arduino'dan gelen satırları kuyruğa aktarır."""
+        try:
+            while not stop_flag.is_set():
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if line:
+                    self.event_queue.put(("serial", line))
+        except (serial.SerialException, OSError):
+            if not stop_flag.is_set():
+                self.event_queue.put(("lost", ser))
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+    def poll_events(self):
+        """Kuyruktaki olayları işler — 20 ms'de bir çağrılır (hızlı tepki)."""
+        try:
+            while True:
+                kind, payload = self.event_queue.get_nowait()
+                if kind == "log":
+                    self.log(payload)
+                elif kind == "serial" and self.serial_port is not None:
+                    self.handle_line(payload)
+                elif kind == "lost" and payload is self.serial_port:
+                    self.disconnect()
+                    self.log("❌ Arduino bağlantısı koptu.")
+        except queue.Empty:
+            pass
+        self.after(POLL_MS, self.poll_events)
+
+    def handle_line(self, line):
+        if line.startswith("DIST:"):
+            value = line[5:]
+            if value.isdigit():
+                self.update_distance(int(value))
+        elif line == "TRIG_SENSOR":
+            self.trigger("Ultrasonik sensör 🖐")
+        elif line == "TRIG_BTN":
+            self.trigger("D2 butonu 🔘")
+        elif line == "READY":
+            self.send_sensor_settings()
+        elif line.startswith("OK:") and line != self.threshold_confirmed:
+            self.threshold_confirmed = line
+            self.log(f"📏 Tetikleme mesafesi ayarlandı: {line[3:]} cm")
+        elif line.startswith("SPDOK:") and line != self.speed_confirmed:
+            self.speed_confirmed = line
+            self.log(f"⚡ Tepki hızı ayarlandı: {self.speed_combo.get().strip()}")
+
+    def update_distance(self, distance):
+        threshold = round(self.slider.get())
+        near = 0 < distance < threshold
+        text = f"{distance} cm" if distance > 0 else "-- cm"
+        self.distance_label.configure(
+            text=text, text_color=COLOR_GREEN if near else COLOR_DISTANCE)
+        self.distance_bar.set(min(distance / 400, 1.0))
+
+    # ────────────── SENSÖR AYARLARI (MESAFE + HIZ) ──────────────
+
+    def on_slider(self, value):
+        self.threshold_label.configure(
+            text=f"Tetikleme mesafesi:  {round(value)} cm")
+        if self.slider_job is not None:
+            self.after_cancel(self.slider_job)
+        self.slider_job = self.after(300, self.send_threshold)
+
+    def on_speed_selected(self, _label):
+        self.save_settings()
+        self.send_speed()
+
+    def send_sensor_settings(self):
+        """Bağlantı sonrası iki ayarı birden Arduino'ya uygular."""
+        self.send_threshold()
+        self.send_speed()
+
+    def send_threshold(self):
+        if self.serial_port is None:
+            return
+        try:
+            self.serial_port.write(f"SET:{round(self.slider.get())}\n".encode())
+        except (serial.SerialException, OSError) as e:
+            self.log(f"❌ Mesafe gönderilemedi: {e}")
+
+    def send_speed(self):
+        if self.serial_port is None:
+            return
+        count = SPEED_OPTIONS.get(self.speed_combo.get(), 2)
+        try:
+            self.serial_port.write(f"SPD:{count}\n".encode())
+        except (serial.SerialException, OSError) as e:
+            self.log(f"❌ Tepki hızı gönderilemedi: {e}")
+
+    # ────────────────────── KAPANIŞ ──────────────────────
+
+    def on_close(self):
+        self.save_settings()
+        self.disconnect()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    app = AutomationApp()
+    app.mainloop()
