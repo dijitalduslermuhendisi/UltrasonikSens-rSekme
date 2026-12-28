@@ -1,0 +1,115 @@
+const byte TRIG_PIN = 9;
+const byte ECHO_PIN = 10;
+const byte BUTTON_PIN = 2;
+
+const unsigned long MEASURE_INTERVAL = 40;   // ms — ölçüm sıklığı
+const unsigned long DEBOUNCE_TIME = 40;      // ms
+const unsigned long COOLDOWN = 5000;         // ms — sensörün kendi koruması
+const int HYSTERESIS = 5;                    // cm
+
+const byte FAR_NEEDED = 8;  // Sıfırlama için ardışık uzak ölçüm (~320 ms)
+                            // → parazitli "0" ölçümü nesneyi "gitmiş" sayamaz
+
+int threshold = 30;         // Arayüzden: SET:komutu
+byte nearNeeded = 2;        // Arayüzden: SPD:komutu (tepki hızı)
+
+bool objectPresent = false;
+byte nearCount = 0;
+byte farCount = 0;
+unsigned long lastMeasure = 0;
+unsigned long lastSensorTrigger = 0;
+
+bool lastReading = HIGH;
+bool buttonState = HIGH;
+unsigned long lastChange = 0;
+
+char command[16];
+byte commandLength = 0;
+
+void setup() {
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  Serial.begin(9600);
+  Serial.println("READY");
+}
+
+void loop() {
+  readCommands();
+  checkButton();
+
+  if (millis() - lastMeasure >= MEASURE_INTERVAL) {
+    lastMeasure = millis();
+    int cm = readDistance();
+    Serial.print("DIST:");
+    Serial.println(cm);
+    checkSensor(cm);
+  }
+}
+
+// Bilgisayardan gelen komutları okur: "SET:50" (mesafe), "SPD:2" (tepki hızı)
+void readCommands() {
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == '\n') {
+      command[commandLength] = '\0';
+      if (strncmp(command, "SET:", 4) == 0) {
+        threshold = constrain(atoi(command + 4), 5, 400);
+        Serial.print("OK:");
+        Serial.println(threshold);
+      } else if (strncmp(command, "SPD:", 4) == 0) {
+        nearNeeded = constrain(atoi(command + 4), 1, 8);
+        Serial.print("SPDOK:");
+        Serial.println(nearNeeded);
+      }
+      commandLength = 0;
+    } else if (commandLength < sizeof(command) - 1) {
+      command[commandLength++] = c;
+    }
+  }
+}
+
+void checkButton() {
+  bool reading = digitalRead(BUTTON_PIN);
+  if (reading != lastReading) {
+    lastReading = reading;
+    lastChange = millis();
+  }
+  if (millis() - lastChange > DEBOUNCE_TIME && reading != buttonState) {
+    buttonState = reading;
+    if (buttonState == LOW) Serial.println("TRIG_BTN");
+  }
+}
+
+int readDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  return duration / 58;
+}
+
+void checkSensor(int cm) {
+  bool isNear = cm > 0 && cm < threshold;
+  bool isFar  = cm == 0 || cm > threshold + HYSTERESIS;
+
+  if (isNear) {
+    farCount = 0;
+    if (nearCount < nearNeeded) nearCount++;
+  } else if (isFar) {
+    nearCount = 0;
+    if (farCount < FAR_NEEDED) farCount++;
+  } else {
+    nearCount = 0;   // belirsiz bölge
+  }
+
+  if (!objectPresent && nearCount >= nearNeeded &&
+      millis() - lastSensorTrigger >= COOLDOWN) {
+    objectPresent = true;
+    lastSensorTrigger = millis();
+    Serial.println("TRIG_SENSOR");
+  }
+  if (objectPresent && farCount >= FAR_NEEDED) objectPresent = false;
+}
